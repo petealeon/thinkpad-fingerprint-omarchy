@@ -17,13 +17,13 @@ set -uo pipefail
 
 SENSOR_VENDOR="06cb"
 SENSOR_ID="009a"
-TARGET_USER="${1:-$USER}"
+TARGET_USER="$USER"
 QUERY_LOGIN_USER="$USER"
 DO_DAEMON=1
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --user) QUERY_LOGIN_USER="$2"; shift 2 ;;
+        --user) QUERY_LOGIN_USER="$2"; TARGET_USER="$2"; shift 2 ;;
         --no-daemon) DO_DAEMON=0; shift ;;
         *) echo "warning: ignoring unknown argument '$1'" >&2; shift ;;
     esac
@@ -95,6 +95,16 @@ if [[ -e /usr/lib/systemd/system/fprintd.service ]]; then
     warn "A 'fprintd.service' unit exists; on this stack it is a leftover shipped by"
     warn "fprintd-clients-git pointing at /usr/lib/fprintd which does not exist."
     warn "Ignore it - do NOT start it. Stock fprintd being installed is the real risk."
+    if journalctl -b --no-pager 2>/dev/null | grep -q 'Two services allocated for the same bus name net.reactivated.Fprint'; then
+        warn "It is also why the journal says 'Two services allocated for the same bus"
+        warn "name net.reactivated.Fprint'; open-fprintd owns the name and stays active."
+    fi
+fi
+
+if [[ -d /usr/share/omarchy ]]; then
+    warn "Do not use Setup > Security > Fingerprint (Omarchy 4.6's panel), the first-run"
+    warn "fingerprint invitation, or 'omarchy setup security fingerprint': they install"
+    warn "stock fprintd, which conflicts with fprintd-clients-git. Use scripts/install.sh."
 fi
 
 section "D-Bus activation (net.reactivated.Fprint)"
@@ -164,7 +174,8 @@ if [[ $DO_DAEMON -eq 1 ]] && command -v fprintd-list >/dev/null 2>&1; then
         say "$out" | while IFS= read -r l; do say "    $l"; done
     else
         warn "fprintd-list ran but no prints shown for '$QUERY_LOGIN_USER'. Enroll with:"
-        say "    fprintd-enroll $QUERY_LOGIN_USER"
+        say "    fprintd-enroll -f right-index-finger $QUERY_LOGIN_USER"
+        say "    (-f is required: python-validity has no mapping for the default 'any')"
     fi
 else
     say "  (skipped fprintd-list - $([ $DO_DAEMON -eq 0 ] && echo '--no-daemon given' || echo 'fprintd-list not found'))"

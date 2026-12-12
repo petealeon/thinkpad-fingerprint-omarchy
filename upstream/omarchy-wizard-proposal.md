@@ -1,9 +1,15 @@
 # Proposal: match-on-chip fingerprint support in `omarchy-setup-security-fingerprint`
 
 > **Status: proposal, not submitted upstream.** This is a design sketch with the
-> real upstream source (branch `quattro`, fetched 2026-09) as the baseline. It
-> exists so the maintainers (and you) can evaluate the change. Nothing here has
-> been sent as a PR. See `omarchy-suggestion.md` for the Discussion post.
+> real upstream source (branch `quattro`, fetched 2026-09) as the baseline, and
+> notes on the Omarchy 4.6 enrollment panel. It exists so the maintainers (and
+> you) can evaluate the change. Nothing here has been sent as a PR. See
+> `omarchy-suggestion.md` for the Discussion post.
+>
+> **Omarchy 4.6 update (see “Omarchy 4.6” below):** enrollment moved into a
+> full-screen panel and a privileged helper, `omarchy-setup-security-fingerprint-enroll`.
+> The package step is still the blocker, but the fix is now a single exemption
+> rather than a daemon swap.
 
 ## The gap
 
@@ -35,6 +41,10 @@ different daemon (`open-fprintd`) that python-validity feeds. That means Omarchy
 would be swapping daemons, not adding a driver.
 
 ## Proposed change (sketch)
+
+> This sketch predates the 4.6 panel. Read the smaller exemption in “Omarchy
+> 4.6” below as the current recommendation; keep this for the daemon-swap
+> background.
 
 Add a fallback after the libfprint install, before enrollment:
 
@@ -70,6 +80,67 @@ fi
 
 `setup_pam_config` / `setup_lock_fingerprint_pam` need no changes — they only
 touch `pam_fprintd.so` and the PAM files, which the new stack also provides.
+
+## Omarchy 4.6: the panel and its helper
+
+4.6 replaced the terminal flow with `Setup > Security > Fingerprint`, a
+full-screen panel (`/usr/share/omarchy/shell/plugins/panels/fingerprint/`) that
+calls `omarchy-setup-security-fingerprint-enroll` through `pkexec`. The helper
+enrolls one named finger with `fprintd-enroll -f <finger>`, verifies it, then
+calls `omarchy-apply-fingerprint-pam` and `omarchy-apply-lock`. The
+first-run invitation opens the same panel.
+
+The only incompatible step is still packages:
+
+```bash
+libfprint_owner=$(pacman -Qqo /usr/lib/libfprint-2.so.2)   # -> libfprint
+if [[ $libfprint_owner != libfprint && $libfprint_owner != libfprint-git ]]; then
+  packages=(fprintd usbutils)          # existing TOD-fork exemption
+else
+  packages=(libfprint-git fprintd usbutils)
+fi
+```
+
+That exemption exists so vendor libfprint forks are not overwritten. A
+python-validity install looks like stock `libfprint` to this test, so the helper
+tries to install `fprintd`, which `Conflicts With: fprintd-clients-git`.
+`open-fprintd` and `python-validity` depend on `fprintd-clients`, so pacman
+refuses and `--noconfirm` takes the safe “no”.
+
+### Smallest 4.6-friendly change
+
+Extend the exemption to the daemon side. If the machine is already running
+`open-fprintd` (or the activation file is not owned by `fprintd`), skip the
+package step entirely and use the live daemon:
+
+```bash
+if [[ $(pacman -Qqo /usr/share/dbus-1/system-services/net.reactivated.Fprint.service 2>/dev/null) == open-fprintd ]] \
+   || pacman -Q open-fprintd >/dev/null 2>&1; then
+  packages=()          # python-validity/open-fprintd already own the stack
+fi
+```
+
+With that, the rest of the 4.6 panel works on this sensor as-is:
+
+- `fprintd-enroll -f right-index-finger` → python-validity maps the name to
+  ANSI position 2.
+- `fprintd-list` returns the same lowercase names the panel's
+  `EnrollmentModel.js` parses, and `-f any` is never sent.
+- `fprintd-verify` identifies against the on-chip template.
+- `omarchy-apply-lock` writes the lock PAM file and resume hook the stack uses.
+
+Two caveats for maintainers:
+
+1. **Dual-boot.** Windows-enrolled templates are reported as
+   `WINBIO_FINGER_UNSPECIFIED_POS_##`, which the panel's `[a-z-]*` parser does
+   not recognise as an enrolled finger. The panel would then suggest enrolling
+   `right-index-finger`, creating a Linux-only record that Windows Hello will
+   not accept. The panel should either hide the “not enrolled” suggestion when
+   the daemon reports non-fprint names, or link to the Windows-interop note.
+2. **Removal.** `omarchy-remove-security-fingerprint` drops
+   `fprintd libfprint libfprint-git` and runs `fprintd-delete`. On this stack
+   that erases on-chip templates (including Windows') and can break
+   `fprintd-clients-git`. Removal needs the same open-fprintd exemption.
 
 ## Open questions for maintainers
 

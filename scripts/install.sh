@@ -12,7 +12,7 @@
 # Usage:
 #   bash scripts/install.sh                 apply everything (interactive polkit prompts)
 #   bash scripts/install.sh --check          status only, changes nothing
-#   bash scripts/install.sh --enroll         also run fprintd-enroll at the end
+#   bash scripts/install.sh --enroll         also enroll right-index-finger at the end
 #   bash scripts/install.sh --priv=sudo      use sudo instead of pkexec for root steps
 #   bash scripts/install.sh --force          continue even if no 06cb sensor is seen
 #
@@ -27,6 +27,9 @@ SENSOR_ID="009a"
 UDEV_RULE_PATH="/etc/udev/rules.d/90-fingerprint-autosuspend.rules"
 BACKUP_BASE="/var/lib/fingerprint-omarchy-backup"
 PAM_SUPPORTED=(sudo polkit-1 sddm omarchy-lock-fingerprint)
+# python-validity maps only the ten named fprint fingers. fprintd-enroll's
+# default ("any") has no position mapping, so every enrollment must name one.
+DEFAULT_FINGER="right-index-finger"
 
 PRIV_CMD=(pkexec)
 YAY_SUDO_ARG="--sudo=pkexec"
@@ -283,8 +286,21 @@ fi
 if [[ -f /etc/pam.d/polkit-1 ]]; then
     backup_or_record polkit-1 /etc/pam.d/polkit-1
     add_pam_lines /etc/pam.d/polkit-1
+    # Upgrade an old bare-pam_unix stack (pre-4.6 recipe) to the system-auth
+    # shape so pam_faillock and the rest of the distro policy stay in play.
+    if ! grep -q 'include[[:space:]]\+system-auth' /etc/pam.d/polkit-1 \
+       && grep -q 'pam_unix\.so' /etc/pam.d/polkit-1; then
+        tmp=$(mktemp)
+        sed -E 's/^([[:space:]]*(auth|account|password|session)[[:space:]]+)required([[:space:]]+)pam_unix\.so/\1include\3system-auth/' \
+            /etc/pam.d/polkit-1 > "$tmp"
+        priv install -o root -g root -m 0644 "$tmp" /etc/pam.d/polkit-1
+        rm -f "$tmp"
+        log "Updated /etc/pam.d/polkit-1 to the system-auth shape."
+    fi
 else
-    # Wizard-equivalent minimal file (verified working on Omarchy).
+    # Omarchy 4.6 shape (and the safe Arch shape): delegate to system-auth so
+    # pam_faillock stays in the stack. Older recipes wrote bare pam_unix lines,
+    # which Omarchy migration 1788256455 rewrites.
     backup_or_record polkit-1 /etc/pam.d/polkit-1
     tmp=$(mktemp)
     {
@@ -293,11 +309,11 @@ else
         fi
         printf '%s\n' \
             'auth      sufficient pam_fprintd.so' \
-            'auth      required pam_unix.so' \
+            'auth      include system-auth' \
             '' \
-            'account   required pam_unix.so' \
-            'password  required pam_unix.so' \
-            'session   required pam_unix.so'
+            'account   include system-auth' \
+            'password  include system-auth' \
+            'session   include system-auth'
     } > "$tmp"
     priv install -o root -g root -m 0644 "$tmp" /etc/pam.d/polkit-1
     rm -f "$tmp"
@@ -354,9 +370,10 @@ log "Done. Backups of everything touched are in $BACKUP_DIR."
 
 if [[ $MODE_ENROLL -eq 1 ]]; then
     say ""
-    say "Starting enrollment. KEEP MOVING YOUR FINGER around the sensor until it completes."
+    say "Starting enrollment (${DEFAULT_FINGER}). Keep touching the sensor until it completes."
     if command -v fprintd-enroll >/dev/null 2>&1; then
-        fprintd-enroll "$USER" || say "Enrollment did not complete - run 'fprintd-enroll $USER' to retry."
+        fprintd-enroll -f "$DEFAULT_FINGER" "$USER" \
+            || say "Enrollment did not complete - run 'fprintd-enroll -f $DEFAULT_FINGER $USER' to retry."
         say "Enrollment step finished."
     else
         die "fprintd-enroll not found."
@@ -364,8 +381,8 @@ if [[ $MODE_ENROLL -eq 1 ]]; then
 else
     say ""
     say "NEXT: enroll your first finger (right index recommended):"
-    say "      fprintd-enroll $USER"
-    say "      (keep moving your finger around the sensor until it completes)"
+    say "      fprintd-enroll -f $DEFAULT_FINGER $USER"
+    say "      (keep touching the sensor until it completes)"
     say ""
     say "Then verify:  sudo -v   (touch the sensor at the prompt)"
     say "              lock the screen and unlock by touching (Omarchy: Super+Ctrl+L)"
@@ -373,10 +390,18 @@ fi
 
 if [[ -d /usr/share/omarchy ]]; then
     say ""
-    say "IMPORTANT (Omarchy): do NOT re-run 'omarchy setup security fingerprint'."
-    say "It reinstalls the stock fprintd stack and fights open-fprintd for the"
-    say "net.reactivated.Fprint D-Bus name. The lock screen auto-uses fingerprints"
-    say "once /etc/pam.d/omarchy-lock-fingerprint exists and prints are enrolled."
+    say "IMPORTANT (Omarchy): do NOT use Setup > Security > Fingerprint, the"
+    say "first-run fingerprint invitation, or 'omarchy setup security fingerprint'."
+    say "Omarchy 4.6's panel runs omarchy-setup-security-fingerprint-enroll, which"
+    say "installs stock fprintd. That conflicts with fprintd-clients-git, which"
+    say "open-fprintd/python-validity require, and would race open-fprintd for the"
+    say "net.reactivated.Fprint D-Bus name. Everything it would do is what this"
+    say "script just did."
+    say ""
+    say "Also avoid Remove > Security > Fingerprint: it runs fprintd-delete and can"
+    say "break fprintd-clients-git. Use scripts/revert.sh instead."
+    say "The lock screen auto-uses fingerprints once"
+    say "/etc/pam.d/omarchy-lock-fingerprint exists and prints are enrolled."
 fi
 
 exit 0

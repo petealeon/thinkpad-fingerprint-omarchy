@@ -30,8 +30,9 @@ for the **python-validity + open-fprintd** stack.
 The T480s ships a **Synaptics, Inc. Metallica MIS Touch Fingerprint Reader**
 (`lsusb`: `06cb:009a`). It is a *match-on-chip* sensor: it builds and matches
 templates in its own firmware, and it is **not supported by upstream libfprint**.
-That's why stock setups (Omarchy's `Setup > Security > Fingerprint`, plain Arch,
-GNOME, etc.) report:
+That's why stock setups (Omarchy's `Setup > Security > Fingerprint`, the
+full-screen fingerprint panel added in Omarchy 4.6, plain Arch, GNOME, etc.)
+report:
 
 ```
 Impossible to enroll: GDBus.Error:...: No devices available
@@ -74,16 +75,21 @@ git clone https://github.com/petealeon/thinkpad-fingerprint-omarchy.git
 cd thinkpad-fingerprint-omarchy
 
 bash scripts/install.sh          # does everything except enrollment
-fprintd-enroll "$USER"           # interactive: keep moving your finger
+fprintd-enroll -f right-index-finger "$USER"   # interactive: keep touching
 sudo -v                          # test: touch the sensor at the prompt
 ```
+
+Always pass `-f` with one of the ten fprint finger names. Without it,
+`fprintd-enroll` asks the daemon to choose (`any`), which python-validity 0.15
+does not map to a finger position. The named form is also what Omarchy 4.6's
+fingerprint panel uses.
 
 `install.sh` is idempotent and backs up everything it touches to
 `/var/lib/fingerprint-omarchy-backup/`. Useful flags:
 
 ```bash
 bash scripts/install.sh --check     # status only, changes nothing
-bash scripts/install.sh --enroll    # run enrollment at the end
+bash scripts/install.sh --enroll    # enroll right-index-finger at the end
 bash scripts/install.sh --priv=sudo # use sudo instead of pkexec/polkit
 ```
 
@@ -151,7 +157,10 @@ Notes:
 - `open-fprintd.service` is **static** (D-Bus activated) — do **not** enable it.
 - Don't start `fprintd.service`: on this stack it's a leftover compat unit
   shipped by `fprintd-clients-git` pointing at `/usr/lib/fprintd`, which does
-  not exist.
+  not exist. On Omarchy 4.6 it may also log
+  `Two services allocated for the same bus name net.reactivated.Fprint`
+  because `open-fprintd.service` claims that name. The unit stays inactive;
+  leave it alone.
 
 ### 5. Wire PAM
 
@@ -168,17 +177,22 @@ auth      sufficient pam_fprintd.so
 `/etc/pam.d/sddm` — same two lines, right after the `#%PAM-1.0` line
 (fingerprint-first login, password fallback).
 
-`/etc/pam.d/polkit-1` — create it (it doesn't exist on Omarchy) with:
+`/etc/pam.d/polkit-1` — create it (it doesn't exist on Omarchy) with the
+Omarchy 4.6 shape, which keeps `pam_faillock` through `system-auth`:
 
 ```
 auth      [success=1 default=ignore] pam_exec.so quiet /usr/bin/omarchy-hw-laptop-closed
 auth      sufficient pam_fprintd.so
-auth      required pam_unix.so
+auth      include system-auth
 
-account   required pam_unix.so
-password  required pam_unix.so
-session   required pam_unix.so
+account   include system-auth
+password  include system-auth
+session   include system-auth
 ```
+
+> Older recipes wrote bare `pam_unix.so` lines here. Omarchy 4.6 migration
+> `1788256455` treats that stack as missing brute-force protection and rewrites
+> it, so use the `include system-auth` form above.
 
 `/etc/pam.d/omarchy-lock-fingerprint` — create it (this is the Omarchy lock
 screen's PAM stack):
@@ -196,10 +210,32 @@ account    include                     system-local-login
 ### 6. Enroll + verify
 
 ```bash
-fprintd-enroll "$USER"     # keep moving your finger; releases after enough data
-fprintd-list "$USER"       # should show your prints
-sudo -v                    # touch the sensor
+fprintd-enroll -f right-index-finger "$USER"   # keep touching until it completes
+fprintd-list "$USER"                           # should show your prints
+sudo -v                                        # touch the sensor
 ```
+
+`-f` is required with python-validity: the default `any` has no finger-position
+mapping. Use one of `right-thumb`, `right-index-finger`, `right-middle-finger`,
+`right-ring-finger`, `right-little-finger` (or the `left-` equivalents).
+
+> **Dual-boot with Windows Hello?** The templates live on the sensor, so the two
+> stacks share them. Either map your Linux user to your real Windows SID and
+> only verify in Linux, or enrol a finger Windows Hello does not already hold.
+> In particular, don't let Omarchy 4.6's panel enrol its suggested
+> `right-index-finger` when Windows already owns that finger — Linux-created
+> records are not accepted by Windows Hello.
+>
+> SID mapping goes in `/etc/python-validity/dbus-service.yaml`:
+>
+> ```yaml
+> user_to_sid:
+>   peter: S-1-5-21-XXXXXXXXXX-XXXXXXXXXX-XXXXXXXXXX-1001
+> ```
+>
+> (`whoami /user` in Windows shows the SID.) Then restart
+> `python3-validity.service open-fprintd.service`. Verify with
+> `fprintd-list "$USER"`; do **not** run `fprintd-enroll` on Linux.
 
 Lock the screen (`Super + Ctrl + L` on Omarchy) and unlock by touch. On reboot,
 the login screen accepts fingerprint then falls back to password.
@@ -213,19 +249,62 @@ detail, and only reports success once its own algorithm has enough.
 
 ## Omarchy-specific notes
 
+### What still works
+
 - The lock screen auto-enables fingerprint unlock once **both** of these are
   true: `/etc/pam.d/omarchy-lock-fingerprint` exists **and**
   `fprintd-list "$USER"` shows an enrolled print. No shell/plugin changes needed.
 - The "Set up fingerprint reader" invitation hook also checks for that PAM file,
-  so it goes quiet automatically.
-- **Do not re-run `omarchy setup security fingerprint`.** Its `setup_pam_config`
-  and package steps assume the stock stack and can reinstall `fprintd`, which
-  then races `open-fprintd` for the D-Bus name. Everything it would do is what
-  this guide does manually.
-- If you ever want Omarchy to handle this natively, see the drafts under
-  `upstream/`: `omarchy-suggestion.md` (Discussion post), plus
-  `omarchy-wizard-proposal.md` and `manual-37-note.md` (reviewed-but-unsubmitted
-  changes to the setup wizard and the manual).
+  so it goes quiet automatically once this recipe has run.
+- `omarchy-apply-fingerprint-pam` writes the same `pam_fprintd.so` and
+  clamshell-gate lines this recipe uses, so Omarchy's own PAM helper is safe.
+- Omarchy 4.6's migrations leave this setup alone: the gate is already present
+  and `/etc/pam.d/polkit-1` already uses `include system-auth`. If you installed
+  from an older copy of this recipe (bare `pam_unix.so` lines), re-run
+  `scripts/install.sh` or let migration `1788256455` rewrite the file.
+
+### Omarchy 4.6 and the new fingerprint panel
+
+Omarchy 4.6 replaced the terminal-only setup with a full-screen panel
+(`omarchy.fingerprint`), driven by `omarchy-setup-security-fingerprint-enroll`
+through `pkexec`. It is opened by **Setup > Security > Fingerprint** and by the
+first-run "Set up fingerprint reader" invitation.
+
+**Do not use that panel on this stack.** Its package step installs
+`libfprint-git fprintd usbutils`. `fprintd` conflicts with
+`fprintd-clients-git`, which `open-fprintd` and `python-validity` require, so
+the transaction cannot resolve. Even if forced, stock `fprintd` would fight
+`open-fprintd` for `net.reactivated.Fprint`. The same applies to the older
+`omarchy setup security fingerprint` command.
+
+The setup already has a vendor-TOD exemption for readers whose libfprint is
+provided by a vendor fork. It does not yet recognise `open-fprintd`; if that
+exemption is extended (see `upstream/omarchy-wizard-proposal.md`), the 4.6 panel
+would work with this sensor — it calls `fprintd-enroll -f <finger>` and reads
+`fprintd-list`, both of which python-validity already supports.
+
+### Things Omarchy 4.6 now manages
+
+- `omarchy-apply-lock` owns `/etc/pam.d/omarchy-lock-fingerprint` and installs
+  the `fprintd-resume` hook. It **removes** the PAM file when `fprintd-list`
+  reports no enrolled prints, so enrol before expecting lock-screen fingerprint
+  to survive an update. On a dual-boot machine, configure the Windows SID
+  mapping instead: `fprintd-list` then sees the Windows templates and Omarchy
+  keeps the PAM file without a Linux-side enrollment.
+- **Do not use `Remove > Security > Fingerprint`.** It runs `fprintd-delete`
+  (which erases the on-chip templates) and drops
+  `fprintd libfprint libfprint-git`, which can break `fprintd-clients-git`. Use
+  `scripts/revert.sh` instead.
+- The leftover `fprintd.service` from `fprintd-clients-git` can log
+  `Two services allocated for the same bus name net.reactivated.Fprint` because
+  `open-fprintd.service` claims the same name. It is inactive; leave it alone.
+
+### Native support
+
+If you want Omarchy to handle this natively, see the drafts under `upstream/`:
+`omarchy-suggestion.md` (Discussion post), plus `omarchy-wizard-proposal.md` and
+`manual-37-note.md` (reviewed-but-unsubmitted changes to the setup wizard and
+the manual).
 
 ## Troubleshooting
 
@@ -236,6 +315,10 @@ detail, and only reports success once its own algorithm has enough.
 | First touch after resume does nothing | Known quirk — retry once; python-validity re-initializes the sensor |
 | `sudo` still asks for password only | Check `/etc/pam.d/sudo` has the two lines at the very top; check `fprintd-list "$USER"` shows your print |
 | Nothing happens at the lock screen | Omarchy needs prints enrolled **and** `/etc/pam.d/omarchy-lock-fingerprint` present |
+| `fprintd-enroll` fails with `EnrollStart failed` or “Unknown finger name” | Use the named form: `fprintd-enroll -f right-index-finger "$USER"` |
+| Omarchy 4.6 panel stops at the package step (`fprintd-clients-git and fprintd are in conflict`) | Don't use the panel on this stack; see “Omarchy 4.6” above. `scripts/install.sh` does the same job without replacing packages. |
+| Lock-screen fingerprint stops after an `omarchy update` | `fprintd-list "$USER"` probably shows no prints, so `omarchy-apply-lock` removed the PAM file. Re-enrol with `-f`, then run `omarchy-apply-lock` (or run the setup panel on a supported stack). |
+| Journal shows `Two services allocated for the same bus name net.reactivated.Fprint` | The leftover `fprintd.service` unit from `fprintd-clients-git`. `open-fprintd` owns the name; leave `fprintd.service` stopped. |
 | Reader shows as `auto` in `power/control` | Re-plug/unplug or `udevadm trigger` — the rule sets `on` on USB add |
 
 ## Reverting
